@@ -1,7 +1,7 @@
 # Notes for AI coding agents
 
-Ona is a Discord moderation bot (`bot.py`, `scam_filter.py`). These rules apply to every
-AI agent working on this repository, including Claude Code and Codex.
+Ona is a Discord moderation bot (`bot.py`, `scam_filter.py`, `word_filter.py`). These
+rules apply to every AI agent working on this repository, including Claude Code and Codex.
 
 ## Check before committing
 
@@ -35,8 +35,8 @@ container `ona`. The old Bot-Hosting.net deployment is retired: do not deploy th
 use the bot-hosting MCP tools for this bot.
 
 After a commit that changes what runs (`bot.py`, `main.py`, `scam_filter.py`,
-`scam-images/`, `Dockerfile`, `.dockerignore`, `compose.yaml`, `pyproject.toml` or
-`uv.lock`) lands on `main`, deploy it without asking:
+`word_filter.py`, `scam-images/`, `Dockerfile`, `.dockerignore`, `compose.yaml`,
+`pyproject.toml` or `uv.lock`) lands on `main`, deploy it without asking:
 
 ```sh
 sh deploy.sh

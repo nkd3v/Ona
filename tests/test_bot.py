@@ -11,6 +11,7 @@ import bot as bot_module
 import scam_filter
 from bot import (
     TIMEOUT_BLOCK,
+    BlockedWordStore,
     LogChannelStore,
     LongTimeout,
     LongTimeoutStore,
@@ -1953,3 +1954,194 @@ class ForumLogTests(unittest.IsolatedAsyncioTestCase):
         # A post archived before the bot started has nothing to compare with.
         await self.bot.on_raw_thread_update(payload)
         self.assertEqual(len(self.sent), 1)
+
+
+class BlockedWordStoreTests(unittest.TestCase):
+    def test_saves_reloads_and_forgets(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "blocked_words.json"
+        store = BlockedWordStore(path)
+        self.assertEqual(store.words, {})
+        store.set(1, ["scam", "free nitro"])
+        store.set(2, ["hack*"])
+        loaded = BlockedWordStore(path)
+        self.assertEqual(loaded.words, {1: ["scam", "free nitro"], 2: ["hack*"]})
+        self.assertEqual(loaded.lists[1].find(["s c a m"]).word, "scam")
+        loaded.set(2, [])
+        self.assertEqual(BlockedWordStore(path).words, {1: ["scam", "free nitro"]})
+        self.assertNotIn(2, loaded.lists)
+
+    def test_unreadable_file_is_reported(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "blocked_words.json"
+        path.write_text("[1, 2]", "utf-8")
+        with self.assertRaises(ValueError):
+            BlockedWordStore(path)
+
+
+def channel_with_bulk_delete(channel_id=2):
+    return SimpleNamespace(id=channel_id, delete_messages=AsyncMock())
+
+
+class BlockedWordBotTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.sent = []
+
+        async def send(**kwargs):
+            self.sent.append(
+                {"embed": kwargs["embed"], "text": kwargs["file"].fp.read().decode("utf-8")}
+            )
+
+        self.bot, _ = make_bot(self, send, scam_images_dir=Path("/nonexistent"))
+        self.bot.blocked_words.set(1, ["scam.com", "free nitro"])
+
+    async def asyncTearDown(self):
+        await self.bot.close()
+
+    async def test_message_with_a_blocked_word_is_deleted_and_logged(self):
+        author = member()
+        message = post(author, content="get FREE N1TRO here")
+        await self.bot.on_message(message)
+        message.delete.assert_awaited_once()
+        author.timeout.assert_not_awaited()  # deleted only
+        embed = self.sent[0]["embed"]
+        self.assertEqual(embed.title, "Blocked word removed")
+        self.assertIn('Blocked word: "free nitro"', embed.description)
+        self.assertIn("Deleted only", str(embed.fields))
+        self.assertIn("blocked word filter", self.sent[0]["text"])
+
+    async def test_word_spelled_across_messages_deletes_every_piece(self):
+        author = member()
+        channel = channel_with_bulk_delete()
+        hello = post(author, 9, content="hello")
+        hello.channel = channel
+        await self.bot.on_message(hello)
+        pieces = []
+        for i, text in enumerate(["s", "c", "A", "M", "dot", "com"]):
+            piece = post(author, 10 + i, content=text)
+            piece.channel = channel
+            pieces.append(piece)
+            await self.bot.on_message(piece)
+            if i < 5:
+                channel.delete_messages.assert_not_awaited()
+        channel.delete_messages.assert_awaited_once()
+        self.assertEqual(channel.delete_messages.await_args.args[0], pieces)
+        self.assertIn("spelled across 6 messages", self.sent[0]["embed"].description)
+        self.assertIn("6/6", str(self.sent[0]["embed"].fields))
+
+        # The deleted pieces are not matched again.
+        more = post(author, 20, content="ok")
+        more.channel = channel
+        await self.bot.on_message(more)
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_pieces_from_other_members_or_channels_do_not_join(self):
+        await self.bot.on_message(post(member(42), 10, content="scam"))
+        await self.bot.on_message(post(member(43), 11, content="dot"))
+        message = post(member(42), 12, channel_id=3, content="com")
+        await self.bot.on_message(message)
+        message.delete.assert_not_awaited()
+        self.assertEqual(self.sent, [])
+
+    async def test_moderators_bots_log_channel_and_other_servers_are_skipped(self):
+        messages = [
+            post(member(moderator=True), content="scam.com"),
+            post(member(bot=True), content="scam.com"),
+            post(member(), content="scam.com", channel_id=999),
+            post(member(), content="scam.com", guild_id=3),
+        ]
+        for message in messages:
+            await self.bot.on_message(message)
+            message.delete.assert_not_awaited()
+        self.assertEqual(self.sent, [])
+
+    async def test_works_without_a_log_channel(self):
+        self.bot.store.channels = {}
+        message = post(member(), content="scam.com")
+        await self.bot.on_message(message)
+        message.delete.assert_awaited_once()
+        self.assertEqual(self.sent, [])
+
+    async def test_editing_a_word_in_is_caught(self):
+        before = post(member(), content="hello")
+        after = post(member(), content="hello free nitro")
+        payload = SimpleNamespace(cached_message=before, message=after)
+        with patch.object(self.bot, "log_edit", AsyncMock()):
+            await self.bot.on_raw_message_edit(payload)
+        after.delete.assert_awaited_once()
+        self.assertIn("edited in", self.sent[0]["embed"].description)
+
+
+class BlockWordCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.bot, _ = make_bot(self, AsyncMock())
+        self.commands = self.bot.tree.get_command("blockword")
+
+    async def asyncTearDown(self):
+        await self.bot.close()
+
+    def answer(self, action):
+        return answer_text(self, action)
+
+    async def run_command(self, name, *args):
+        action = interaction()
+        await self.commands.get_command(name).callback(self.commands, action, *args)
+        return self.answer(action)
+
+    def test_only_server_managers_see_the_command(self):
+        data = self.commands.to_dict(self.bot.tree)
+        self.assertEqual(int(data["default_member_permissions"]), 32)  # Manage Server
+        names = [option["name"] for option in data["options"]]
+        self.assertEqual(sorted(names), ["add", "list", "remove"])
+
+    async def test_add_list_and_remove(self):
+        self.assertIn("No words are blocked", await self.run_command("list"))
+
+        text = await self.run_command("add", "scam, Free  Nitro, sc*am, !!!, SCAM")
+        self.assertIn("Blocked: `scam`, `Free Nitro`.", text)
+        self.assertIn("Already blocked: `scam`", text)
+        self.assertIn("start or end", text)
+        self.assertIn("letters or digits", text)
+        self.assertEqual(
+            BlockedWordStore(self.bot.blocked_words.path).words, {1: ["scam", "Free Nitro"]}
+        )
+        self.assertIsNotNone(self.bot.blocked_words.lists[1].find(["s c a m"]))
+
+        text = await self.run_command("add", "scam")
+        self.assertIn("Already blocked", text)
+        self.assertNotIn("Blocked:", text)
+
+        text = await self.run_command("list")
+        self.assertIn("Blocked words (2):", text)
+        self.assertLess(text.index("`Free Nitro`"), text.index("`scam`"))
+
+        action = SimpleNamespace(client=self.bot, guild_id=1)
+        choices = await bot_module.blocked_word_choices(action, "nit")
+        self.assertEqual([choice.value for choice in choices], ["Free Nitro"])
+
+        self.assertIn(
+            "No longer blocked: `Free Nitro`", await self.run_command("remove", "free nitro")
+        )
+        self.assertIn("is not blocked", await self.run_command("remove", "nope"))
+        self.assertEqual(BlockedWordStore(self.bot.blocked_words.path).words, {1: ["scam"]})
+        await self.run_command("remove", "scam")
+        self.assertEqual(BlockedWordStore(self.bot.blocked_words.path).words, {})
+
+    async def test_add_warns_about_missing_permission_and_log_channel(self):
+        self.bot.store.channels = {}
+        action = interaction()
+        action.guild.me.guild_permissions.manage_messages = False
+        await self.commands.get_command("add").callback(self.commands, action, "scam")
+        text = self.answer(action)
+        self.assertIn("Manage Messages permission", text)
+        self.assertIn("/logchannel set", text)
+
+    async def test_limit_and_list_length(self):
+        words = [f"word{i}" for i in range(500)]
+        self.bot.blocked_words.set(1, words)
+        self.assertIn("at most 500", await self.run_command("add", "another"))
+        text = await self.run_command("list")
+        self.assertLessEqual(len(text), 2000)
+        self.assertIn("more", text)

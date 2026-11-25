@@ -9,7 +9,7 @@ set -eu
 HOST=${DEPLOY_HOST:-root@oci1}
 DIR=${DEPLOY_DIR:-/opt/ona}
 REF=${1:-HEAD}
-FILES="Dockerfile .dockerignore compose.yaml pyproject.toml uv.lock bot.py main.py scam_filter.py scam-images"
+FILES="Dockerfile .dockerignore compose.yaml pyproject.toml uv.lock bot.py main.py scam_filter.py word_filter.py scam-images"
 
 cd "$(dirname "$0")"
 commit=$(git rev-parse --short "$REF^{commit}")

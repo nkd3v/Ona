@@ -15,6 +15,9 @@ A Python bot for Discord servers that:
   fapwin.com) images posted by hacked accounts, and times out the poster. It can also
   read the text in images to catch new versions of the scam. See
   [Scam filter](#scam-filter).
+- deletes messages containing words or phrases each server blocks with `/blockword`,
+  even when they are disguised, such as `s c a m`, `$c4m` or one letter per message.
+  See [Blocked words](#blocked-words).
 - runs a trap channel: anyone who posts in a channel marked "do not send messages
   here" is timed out and their recent messages are deleted. Spam bots post
   everywhere, so they fall for it. See [Trap channel](#trap-channel).
@@ -216,6 +219,45 @@ only briefly while reading them and does not use them for anything else.
 
 The bot's creator can run `/ocrquota` in a direct message with the bot to see how many
 images it read this month, how many are left and when the count resets.
+
+## Blocked words
+
+Each server can block its own words and phrases. A member's message that contains one
+is deleted and logged in the moderator log channel as "Blocked word removed", with a
+transcript. Nothing else happens to the member.
+
+| Command | What it does |
+| --- | --- |
+| `/blockword add words:` | Block one or more words or phrases, separated by commas, such as `scam, free nitro, scam.com` |
+| `/blockword list` | List this server's blocked words. Only you see the answer |
+| `/blockword remove word:` | Stop blocking a word. It suggests the blocked words as you type |
+
+A blocked word matches only as a whole word, so `ass` does not match "class" and `scam`
+does not match "scams". Put `*` at the start or end to match inside longer words:
+`scam*` also matches "scammer", and `*coin` matches "bitcoin". Words in Thai, Chinese,
+Japanese and other scripts written without spaces match anywhere in the text.
+
+These disguises are caught too:
+
+- spaces or punctuation inside the word: `s c a m`, `s.c.a.m`, `sc-am`
+- one piece per message: `s`, `c`, `A`, `M`, `dot`, `com` sent one after another in
+  the same channel within 90 seconds. Every piece is deleted
+- repeated letters: `scaaam`
+- digits and symbols for letters: `$c4m`, `5cam`
+- accents, styled or full-width letters, lookalike Cyrillic or Greek letters and hidden
+  characters: `scám`, `𝐬𝐜𝐚𝐦`, `ｓｃａｍ`
+- the word "dot" for a dot: `scam dot com` matches `scam.com`
+- phrases written without spaces: `freenitro` matches `free nitro`
+- editing a blocked word into a message that was already sent
+
+Pieces of 3 characters or fewer can be joined to spell a word, but longer pieces must
+be whole words, so "the rapist" does not match `therapist`.
+
+Like the other setup commands, only members with **Manage Server** see these commands.
+Members with **Manage Messages**, bots and the log channel are never checked. Blocked
+words work even without a log channel, but you need one to see what was removed. The
+bot needs **Manage Messages** to delete messages. A server can block up to 500 words of
+up to 100 characters each. They are saved in `data/blocked_words.json`.
 
 ## Creator only
 

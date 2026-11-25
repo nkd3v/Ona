@@ -1,5 +1,5 @@
-"""Log deleted and edited messages and members joining or leaving, remove scam posts and run a
-spam-bot trap channel."""
+"""Log deleted and edited messages and members joining or leaving, remove scam posts and
+blocked words, and run a spam-bot trap channel."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from discord import app_commands
 from dotenv import load_dotenv
 
 import scam_filter
+import word_filter
 
 log = logging.getLogger(__name__)
 
@@ -236,6 +237,37 @@ class MemberLogStore:
             del channels[guild_id]
         save_json(self.path, {str(k): v for k, v in channels.items()})
         self.channels = channels
+
+
+class BlockedWordStore:
+    """Each server's blocked words, added with /blockword add and saved to a JSON file."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.words: dict[int, list[str]] = {}
+        try:
+            raw = json.loads(path.read_text("utf-8"))
+            self.words = {int(k): [str(w) for w in v] for k, v in raw.items()}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            raise ValueError(f"Cannot read saved blocked words from {path}: {exc}") from exc
+        self.lists = {guild: word_filter.WordList(words) for guild, words in self.words.items()}
+
+    def set(self, guild_id: int, words: list[str]) -> None:
+        """Save a server's blocked words; an empty list forgets the server."""
+        saved = dict(self.words)
+        if words:
+            saved[guild_id] = list(words)
+        else:
+            saved.pop(guild_id, None)
+        save_json(self.path, {str(k): v for k, v in saved.items()})
+        self.words = saved
+        self.lists = dict(self.lists)
+        if words:
+            self.lists[guild_id] = word_filter.WordList(words)
+        else:
+            self.lists.pop(guild_id, None)
 
 
 @dataclass(frozen=True)
@@ -519,6 +551,9 @@ class ModeratorBot(discord.Client):
         self.long_timeouts = LongTimeoutStore(settings.data_dir / "long_timeouts.json")
         self.member_logs = MemberLogStore(settings.data_dir / "member_logs.json")
         self.servers = ServerStore(settings.data_dir / "servers.json")
+        self.blocked_words = BlockedWordStore(settings.data_dir / "blocked_words.json")
+        # Each member's last messages per channel, to find words spelled across several.
+        self.recent_texts = word_filter.RecentMessages()
         # The bot's creator: the application's owner, or its team's members.
         self.owner_ids: frozenset[int] = frozenset()
         self.bot_public: bool | None = None
@@ -552,6 +587,7 @@ class ModeratorBot(discord.Client):
         self.tree.add_command(LogChannelCommands(self))
         self.tree.add_command(TrapChannelCommands(self))
         self.tree.add_command(MemberLogCommands(self))
+        self.tree.add_command(BlockWordCommands(self))
         self.tree.add_command(timeout_command)
         self.tree.add_command(untimeout_command)
         self.tree.add_command(timeouts_command)
@@ -914,6 +950,9 @@ class ModeratorBot(discord.Client):
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         await self.log_edit(payload.cached_message, payload.message)
+        # Editing a blocked word into a message counts like sending it.
+        if self.is_text_edit(payload.cached_message, payload.message):
+            await self.check_blocked_words(payload.message, edited=True)
 
     @staticmethod
     def is_text_edit(before: discord.Message | None, after: discord.Message) -> bool:
@@ -1160,12 +1199,57 @@ class ModeratorBot(discord.Client):
         if (trap := self.trap_for(message)) is not None:
             await self.spring_trap(message, trap)
             return
+        if await self.check_blocked_words(message):
+            return
         if not self.should_scan(message):
             return
         found = await self.find_scam(message)
         if found is not None:
             reason, copies = found
             await self.remove_scam(message, reason, copies)
+
+    async def check_blocked_words(self, message: discord.Message, *, edited: bool = False) -> bool:
+        """Delete a member's message with a blocked word, and the earlier messages it was
+        spelled across. True if something was found.
+
+        Works without a log channel, since the server chose these words itself.
+        """
+        if message.guild is None or not self.is_allowed(message.guild.id):
+            return False
+        words = self.blocked_words.lists.get(message.guild.id)
+        if not words or not self.is_member_post(message):
+            return False
+        if message.channel.id == self.store.channels.get(message.guild.id):
+            return False
+        text, _ = message_parts(message)
+        key = (message.guild.id, message.channel.id, message.author.id)
+        if edited:
+            recent = [(message, text)]
+        else:
+            recent = self.recent_texts.add(key, message, text, datetime.now(UTC))
+        match = words.find([item[1] for item in recent])
+        if match is None:
+            return False
+        copies = [recent[i][0] for i in match.sources]
+        self.recent_texts.forget(key, copies)
+        word = discord.utils.escape_markdown(match.word)
+        reason = f'Blocked word: "{word}"'
+        if len(copies) > 1:
+            reason += f", spelled across {len(copies)} messages"
+        elif edited:
+            reason += ", edited in"
+        deleted = await self.delete_messages(copies, reason)
+        await self.log_removal(
+            message,
+            copies,
+            reason,
+            deleted,
+            "Deleted only",
+            title="Blocked word removed",
+            actor="this bot's blocked word filter",
+            file_prefix="blocked-word",
+        )
+        return True
 
     async def find_scam(self, message: discord.Message) -> tuple[str, list[discord.Message]] | None:
         """Return why the message is a scam and every copy to delete, or None."""
@@ -2279,6 +2363,139 @@ class TrapChannelCommands(
             "Use `/trapchannel set` to turn it back on.",
         )
         await delete_notice(self.bot, trap)
+
+
+async def blocked_word_choices(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    bot: ModeratorBot = interaction.client
+    words = bot.blocked_words.words.get(interaction.guild_id, [])
+    current = current.casefold()
+    return [
+        app_commands.Choice(name=shorten(word, 100), value=word)
+        for word in words
+        if current in word.casefold()
+    ][:25]
+
+
+class BlockWordCommands(
+    app_commands.Group,
+    name="blockword",
+    description="Delete messages that contain words you choose",
+    guild_only=True,
+    default_permissions=discord.Permissions(manage_guild=True),
+):
+    def __init__(self, bot: ModeratorBot) -> None:
+        super().__init__()
+        self.bot = bot
+
+    def save(self, interaction: discord.Interaction, words: list[str]) -> bool:
+        try:
+            self.bot.blocked_words.set(interaction.guild_id, words)
+        except OSError:
+            log.exception("Could not save blocked words for server %s", interaction.guild_id)
+            return False
+        return True
+
+    @app_commands.command(name="add", description="Delete messages that contain a word or phrase")
+    @app_commands.describe(
+        words='One or more, separated by commas. Add "*" to also match inside longer words: scam*'
+    )
+    async def add(
+        self, interaction: discord.Interaction, words: app_commands.Range[str, 1, 1000]
+    ) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await reply(interaction, "Invite the bot to this server first.")
+            return
+        current = list(self.bot.blocked_words.words.get(guild.id, []))
+        keys = {}
+        for word in current:
+            if (compiled := word_filter.compile_word(word)) is not None:
+                keys[compiled.key] = word
+        added, already, problems = [], [], []
+        for word in (" ".join(w.split()) for w in words.split(",")):
+            if not word:
+                continue
+            if problem := word_filter.problem(word):
+                problems.append(problem)
+                continue
+            key = word_filter.compile_word(word).key
+            if key in keys:
+                already.append(keys[key])
+                continue
+            keys[key] = word
+            added.append(word)
+        if len(current) + len(added) > word_filter.MAX_WORDS:
+            await reply(
+                interaction,
+                f"A server can block at most {word_filter.MAX_WORDS} words, and "
+                f"{len(current)} are blocked now. Remove some first.",
+            )
+            return
+        if added and not self.save(interaction, current + added):
+            await reply(interaction, "I could not save this setting. Check the bot's console.")
+            return
+        if added:
+            log.info("Server %s (%s): blocked %s word(s)", guild, guild.id, len(added))
+        lines = []
+        if added:
+            lines.append(f"Blocked: {word_list(added)}.")
+            lines.append(
+                "Messages with these are deleted, including disguised forms such as "
+                "`s c a m`, `$c4m`, `scaaam` or one letter per message. Members with "
+                "Manage Messages are not checked."
+            )
+        if already:
+            lines.append(f"Already blocked: {word_list(already)}.")
+        lines += problems
+        if added:
+            me = guild.me
+            if me is not None and not me.guild_permissions.manage_messages:
+                lines.append("I also need the Manage Messages permission to delete them.")
+            if self.bot.log_channel_for(guild.id) is None:
+                lines.append("Set a log channel with `/logchannel set` to see what is removed.")
+        await reply(interaction, shorten("\n".join(lines) or "Give a word to block.", 2000))
+
+    @app_commands.command(name="remove", description="Stop blocking a word or phrase")
+    @app_commands.describe(word="A blocked word, as /blockword list shows it")
+    @app_commands.autocomplete(word=blocked_word_choices)
+    async def remove(
+        self, interaction: discord.Interaction, word: app_commands.Range[str, 1, 1000]
+    ) -> None:
+        current = list(self.bot.blocked_words.words.get(interaction.guild_id, []))
+        compiled = word_filter.compile_word(word)
+        key = compiled.key if compiled else None
+        kept = [
+            w
+            for w in current
+            if w != word
+            and (key is None or getattr(word_filter.compile_word(w), "key", None) != key)
+        ]
+        if len(kept) == len(current):
+            text = f"{word_list([word])} is not blocked. See `/blockword list`."
+            await reply(interaction, shorten(text, 2000))
+            return
+        if not self.save(interaction, kept):
+            await reply(interaction, "I could not save this setting. Check the bot's console.")
+            return
+        removed = [w for w in current if w not in kept]
+        await reply(interaction, shorten(f"No longer blocked: {word_list(removed)}.", 2000))
+
+    @app_commands.command(name="list", description="List this server's blocked words")
+    async def list_words(self, interaction: discord.Interaction) -> None:
+        words = self.bot.blocked_words.words.get(interaction.guild_id, [])
+        if not words:
+            await reply(interaction, "No words are blocked. Use `/blockword add` to add some.")
+            return
+        header = f"Blocked words ({len(words)}):"
+        lines = [f"- {word_list([word])}" for word in sorted(words, key=str.casefold)]
+        await reply(interaction, header + "\n" + fit_lines(lines, 1990 - len(header)))
+
+
+def word_list(words: list[str]) -> str:
+    """Words in code style, so markdown and mentions in them show as typed."""
+    return ", ".join(f"`{word.replace('`', 'ˋ')}`" for word in words)
 
 
 class MemberLogCommands(

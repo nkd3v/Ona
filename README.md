@@ -240,8 +240,8 @@ Japanese and other scripts written without spaces match anywhere in the text.
 These disguises are caught too:
 
 - spaces or punctuation inside the word: `s c a m`, `s.c.a.m`, `sc-am`
-- one piece per message: `s`, `c`, `A`, `M`, `dot`, `com` sent one after another in
-  the same channel within 90 seconds. Every piece is deleted
+- one piece per message: `s`, `c`, `A`, `M`, `dot`, `com` or `fox`, `name` sent one
+  after another in the same channel within 90 seconds. Every piece is deleted
 - repeated letters: `scaaam`
 - digits and symbols for letters: `$c4m`, `5cam`
 - accents, styled or full-width letters, lookalike Cyrillic or Greek letters and hidden
@@ -250,8 +250,9 @@ These disguises are caught too:
 - phrases written without spaces: `freenitro` matches `free nitro`
 - editing a blocked word into a message that was already sent
 
-Pieces of 3 characters or fewer can be joined to spell a word, but longer pieces must
-be whole words, so "the rapist" does not match `therapist`.
+Pieces of 3 characters or fewer, and pieces sent as a message of their own, can be
+joined to spell a word. Longer pieces inside a message must be whole words, so "the
+rapist" does not match `therapist`.
 
 Like the other setup commands, only members with **Manage Server** see these commands.
 Members with **Manage Messages**, bots and the log channel are never checked. Blocked

@@ -4,15 +4,16 @@ Each blocked word matches as a whole word, so "ass" does not match "class". Thes
 disguises still match:
 
 - spacing and punctuation inside the word: "s c a m", "s.c.a.m", "sc-am"
-- one piece per message: "s", "c", "a", "m" sent one after another
+- one piece per message: "s", "c", "a", "m" or "fox", "name" sent one after another
 - repeated letters: "scaaam"
 - letters swapped for digits or symbols: "$c4m", "5cam"
 - accents, styled or full-width letters, lookalike Cyrillic or Greek letters and hidden
   characters: "scám", "𝐬𝐜𝐚𝐦", "ｓｃａｍ", "ѕсаm", "sc​am"
 - "dot" written out: "scam dot com" matches "scam.com"
 
-Short pieces (3 characters or fewer) can be joined to spell a word, but longer ones
-must be whole words, so "the rapist" does not spell "therapist".
+Short pieces (3 characters or fewer), and pieces sent as a message of their own, can be
+joined to spell a word. Longer pieces inside a message must be whole words, so "the
+rapist" does not spell "therapist".
 
 A "*" at the start or end of a blocked word lets it match inside a longer word: "scam*"
 matches "scammer". Words in scripts written without spaces, such as Thai, Chinese or
@@ -32,7 +33,8 @@ from typing import Any
 
 MAX_WORDS = 500  # per server
 MAX_WORD_LENGTH = 100
-# Pieces this short may be joined to spell a word.
+# Pieces this short may be joined to spell a word. So may a piece of any length that is
+# a whole message: sending "fox" then "name" is a deliberate split of "foxname".
 MAX_PIECE = 3
 # Words treated as punctuation: "scam dot com" reads as "scam.com".
 SEPARATOR_WORDS = frozenset({"dot"})
@@ -226,6 +228,7 @@ class _Text:
     pieces: list[str]
     sources: list[int]  # which text each piece came from
     newest: int  # index of the first piece of the newest text
+    joinable: list[bool]  # whether each piece may be joined with others to spell a word
 
 
 def _split(texts: Sequence[str], leet: bool) -> _Text:
@@ -234,6 +237,9 @@ def _split(texts: Sequence[str], leet: bool) -> _Text:
     def split(text: str) -> list[str]:
         cleaned = clean(text)
         return pieces(cleaned.translate(_LEET) if leet else cleaned)
+
+    def joinable(found: list[str]) -> list[bool]:
+        return [len(found) == 1 or len(piece) <= MAX_PIECE for piece in found]
 
     newest = len(texts) - 1
     older: list[tuple[int, list[str]]] = []
@@ -246,12 +252,14 @@ def _split(texts: Sequence[str], leet: bool) -> _Text:
         count += len(found)
     all_pieces: list[str] = []
     sources: list[int] = []
-    for index, found in reversed(older):
+    joins: list[bool] = []
+    for index, found in [*reversed(older), (newest, split(texts[newest]))]:
+        if index == newest:
+            start = len(all_pieces)
         all_pieces += found
         sources += [index] * len(found)
-    start = len(all_pieces)
-    found = split(texts[newest])
-    return _Text(all_pieces + found, sources + [newest] * len(found), start)
+        joins += joinable(found)
+    return _Text(all_pieces, sources, start, joins)
 
 
 class WordList:
@@ -294,7 +302,7 @@ class WordList:
         items = text.pieces
         for start in range(max(0, text.newest - LOOKBACK_PIECES), len(items)):
             for word in (*self.by_first.get(items[start][0], ()), *self.anywhere):
-                end = _match_words(items, start, word, 0, text.newest)
+                end = _match_words(text, start, word, 0)
                 if end is not None:
                     return Match(word.text, range(text.sources[start], text.sources[end - 1] + 1))
         return None
@@ -312,32 +320,31 @@ class WordList:
         return None
 
 
-def _match_words(
-    items: list[str], start: int, word: BlockedWord, done: int, newest: int
-) -> int | None:
-    """Where a match of word.words[done:] starting at items[start] ends, or None.
+def _match_words(text: _Text, start: int, word: BlockedWord, done: int) -> int | None:
+    """Where a match of word.words[done:] starting at text.pieces[start] ends, or None.
 
-    One whole piece, or several short pieces joined, spells one or more of the words.
+    One whole piece, or several joinable pieces joined, spells one or more of the words.
     The match must reach the newest text.
     """
+    items = text.pieces
     if done == len(word.words):
-        return start if start > newest else None
+        return start if start > text.newest else None
     if start >= len(items):
         return None
     for upto in range(done + 1, len(word.words) + 1):
         pattern = word.pattern(done, upto)
         if pattern.fullmatch(items[start]):
-            end = _match_words(items, start + 1, word, upto, newest)
+            end = _match_words(text, start + 1, word, upto)
             if end is not None:
                 return end
         joined, end = "", start
         # Room for repeated letters, and for the rest of a word ending in "*".
         limit = 3 * sum(map(len, word.words[done:upto])) + MAX_PIECE
-        while end < len(items) and len(items[end]) <= MAX_PIECE and len(joined) < limit:
+        while end < len(items) and text.joinable[end] and len(joined) < limit:
             joined += items[end]
             end += 1
             if end - start >= 2 and pattern.fullmatch(joined):
-                found = _match_words(items, end, word, upto, newest)
+                found = _match_words(text, end, word, upto)
                 if found is not None:
                     return found
     return None

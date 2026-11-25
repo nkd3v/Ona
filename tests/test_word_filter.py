@@ -73,6 +73,16 @@ class MatchTests(unittest.TestCase):
         self.assertEqual(match.word, "scam.com")
         self.assertEqual(match.sources, range(1, 7))  # includes the "dot" message
         self.assertEqual(self.words.find(["sca", "m"]).sources, range(0, 2))
+        # A piece sent as a message of its own joins whatever its length.
+        foxname = wf.WordList(["foxname"])
+        self.assertEqual(foxname.find(["fox", "name"]).sources, range(0, 2))
+        self.assertEqual(foxname.find(["hi", "fox", "name!"]).sources, range(1, 3))
+        self.assertEqual(foxname.find(["f", "oxna", "me"]).sources, range(0, 3))
+        self.assertIsNone(foxname.find(["fox name"]))  # a long piece inside a message
+        self.assertEqual(foxname.find(["my fox", "name"]).sources, range(0, 2))
+        # "foxx" is longer than 3 characters and not a message of its own.
+        self.assertIsNone(foxname.find(["my foxx", "name"]))
+        self.assertIsNone(self.found("the rapist"))
         self.assertIsNone(self.found("s", "hi", "c"))
         self.assertIsNone(self.found("lol", "ok", "ya"))
 

@@ -12,10 +12,10 @@ import scam_filter
 from bot import (
     TIMEOUT_BLOCK,
     BlockedWordStore,
-    LinkBlockStore,
     LogChannelStore,
     LongTimeout,
     LongTimeoutStore,
+    MemberBlockStore,
     MemberLogStore,
     ModeratorBot,
     ServerAccess,
@@ -2153,15 +2153,15 @@ class LinkBlockStoreTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         path = Path(folder.name) / "link_blocks.json"
-        store = LinkBlockStore(path)
+        store = MemberBlockStore(path)
         self.assertEqual(store.users, {})
         store.set(1, 42, True)
         store.set(1, 43, True)
         store.set(2, 42, True)
-        self.assertEqual(LinkBlockStore(path).users, {1: {42, 43}, 2: {42}})
+        self.assertEqual(MemberBlockStore(path).users, {1: {42, 43}, 2: {42}})
         store.set(2, 42, False)
         store.set(1, 43, False)
-        self.assertEqual(LinkBlockStore(path).users, {1: {42}})
+        self.assertEqual(MemberBlockStore(path).users, {1: {42}})
 
     def test_unreadable_file_is_reported(self):
         folder = tempfile.TemporaryDirectory()
@@ -2169,7 +2169,7 @@ class LinkBlockStoreTests(unittest.TestCase):
         path = Path(folder.name) / "link_blocks.json"
         path.write_text("[1, 2]", "utf-8")
         with self.assertRaises(ValueError):
-            LinkBlockStore(path)
+            MemberBlockStore(path)
 
 
 class LinkBlockBotTests(unittest.IsolatedAsyncioTestCase):
@@ -2269,8 +2269,126 @@ class LinkBlockCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("No one's links", await self.run_command("list"))
         self.assertIn("can no longer send links", await self.run_command("add", user))
         self.assertIn("already blocked", await self.run_command("add", user))
-        self.assertEqual(LinkBlockStore(self.bot.link_blocks.path).users, {1: {42}})
+        self.assertEqual(MemberBlockStore(self.bot.link_blocks.path).users, {1: {42}})
         self.assertIn("<@42> (`42`)", await self.run_command("list"))
         self.assertIn("can send links again", await self.run_command("remove", user))
         self.assertIn("are not blocked", await self.run_command("remove", user))
-        self.assertEqual(LinkBlockStore(self.bot.link_blocks.path).users, {})
+        self.assertEqual(MemberBlockStore(self.bot.link_blocks.path).users, {})
+
+
+class AttachmentBlockBotTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.sent = []
+
+        async def send(**kwargs):
+            self.sent.append(
+                {"embed": kwargs["embed"], "text": kwargs["file"].fp.read().decode("utf-8")}
+            )
+
+        self.bot, _ = make_bot(self, send, scam_images_dir=Path("/nonexistent"))
+        self.bot.attachment_blocks.set(1, 42, True)
+
+    async def asyncTearDown(self):
+        await self.bot.close()
+
+    def file_post(self, author=None, message_id=10, **kwargs):
+        files = [attachment(b"notes", "notes.txt")]
+        return post(author or member(), message_id, attachments=files, **kwargs)
+
+    async def test_attachment_from_blocked_member_is_deleted_and_logged(self):
+        author = member()
+        message = self.file_post(author)
+        await self.bot.on_message(message)
+        message.delete.assert_awaited_once()
+        author.timeout.assert_not_awaited()  # deleted only
+        self.assertEqual(self.sent[0]["embed"].title, "Blocked attachment removed")
+        self.assertIn("attachment block", self.sent[0]["text"])
+        self.assertIn("notes.txt", self.sent[0]["text"])
+
+    async def test_applies_to_chosen_moderators_and_bots(self):
+        authors = (member(moderator=True), member(bot=True))
+        for message_id, author in enumerate(authors, start=10):
+            message = self.file_post(author, message_id)
+            await self.bot.on_message(message)
+            message.delete.assert_awaited_once()
+
+    async def test_forwarded_attachment_is_deleted(self):
+        message = post(member())
+        files = [attachment(b"notes", "notes.txt")]
+        message.message_snapshots = [SimpleNamespace(content="", attachments=files)]
+        await self.bot.on_message(message)
+        message.delete.assert_awaited_once()
+
+    async def test_other_messages_members_channels_and_servers_are_kept(self):
+        messages = [
+            post(member(), content="https://example.com/cat.png"),
+            self.file_post(member(43)),
+            self.file_post(channel_id=999),
+            self.file_post(guild_id=2),
+        ]
+        for message in messages:
+            await self.bot.on_message(message)
+            message.delete.assert_not_awaited()
+        self.assertEqual(self.sent, [])
+
+    async def test_file_with_a_link_is_removed_once_when_both_are_blocked(self):
+        self.bot.link_blocks.set(1, 42, True)
+        message = self.file_post(content="https://example.com")
+        await self.bot.on_message(message)
+        message.delete.assert_awaited_once()
+        self.assertEqual([s["embed"].title for s in self.sent], ["Blocked attachment removed"])
+
+    async def test_scam_post_still_gets_the_scam_action(self):
+        author = member()
+        await self.bot.on_message(self.file_post(author, content="https://wispwin.com"))
+        author.timeout.assert_awaited_once()
+        self.assertEqual([s["embed"].title for s in self.sent], ["Scam post removed"])
+
+    async def test_works_without_a_log_channel(self):
+        self.bot.store.channels = {}
+        message = self.file_post()
+        await self.bot.on_message(message)
+        message.delete.assert_awaited_once()
+        self.assertEqual(self.sent, [])
+
+    async def test_editing_a_file_in_is_caught(self):
+        before = post(member(), content="hello")
+        after = self.file_post(content="hello")
+        payload = SimpleNamespace(cached_message=before, message=after)
+        with patch.object(self.bot, "log_edit", AsyncMock()):
+            await self.bot.on_raw_message_edit(payload)
+        after.delete.assert_awaited_once()
+        self.assertIn("edited in", self.sent[0]["embed"].description)
+
+
+class AttachmentBlockCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.bot, _ = make_bot(self, AsyncMock())
+        self.commands = self.bot.tree.get_command("attachmentblock")
+
+    async def asyncTearDown(self):
+        await self.bot.close()
+
+    async def run_command(self, name, *args):
+        action = interaction()
+        await self.commands.get_command(name).callback(self.commands, action, *args)
+        return answer_text(self, action)
+
+    def test_only_server_managers_see_the_command(self):
+        data = self.commands.to_dict(self.bot.tree)
+        self.assertEqual(int(data["default_member_permissions"]), 32)  # Manage Server
+        names = [option["name"] for option in data["options"]]
+        self.assertEqual(sorted(names), ["add", "list", "remove"])
+
+    async def test_add_list_and_remove(self):
+        user = SimpleNamespace(id=42, mention="<@42>")
+        self.assertIn("No one's attachments", await self.run_command("list"))
+        self.assertIn("can no longer send attachments", await self.run_command("add", user))
+        self.assertIn("already blocked", await self.run_command("add", user))
+        path = self.bot.attachment_blocks.path
+        self.assertEqual(MemberBlockStore(path).users, {1: {42}})
+        self.assertEqual(self.bot.link_blocks.users, {})
+        self.assertIn("<@42> (`42`)", await self.run_command("list"))
+        self.assertIn("can send attachments again", await self.run_command("remove", user))
+        self.assertIn("are not blocked", await self.run_command("remove", user))
+        self.assertEqual(MemberBlockStore(path).users, {})

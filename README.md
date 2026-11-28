@@ -20,6 +20,8 @@ A Python bot for Discord servers that:
   See [Blocked words](#blocked-words).
 - stops chosen members from sending links with `/linkblock`. See
   [Blocking links from a member](#blocking-links-from-a-member).
+- stops chosen members from sending attachments with `/attachmentblock`. See
+  [Blocking attachments from a member](#blocking-attachments-from-a-member).
 - runs a trap channel: anyone who posts in a channel marked "do not send messages
   here" is timed out and their recent messages are deleted. Spam bots post
   everywhere, so they fall for it. See [Trap channel](#trap-channel).
@@ -285,6 +287,29 @@ choose, including moderators and other bots, in every channel except the log cha
 works without a log channel, and the bot needs **Manage Messages** to delete messages.
 Blocks stay if the member leaves and rejoins. A scam link still gets the usual
 [scam action](#scam-filter). Blocks are saved in `data/link_blocks.json`.
+
+## Blocking attachments from a member
+
+You can also stop particular members from uploading files. Their messages with an
+attachment are deleted and logged in the moderator log channel as "Blocked attachment
+removed", with a transcript. Nothing else happens to the member.
+
+| Command | What it does |
+| --- | --- |
+| `/attachmentblock add member:` | Delete every message with a file from this member |
+| `/attachmentblock remove member:` | Let the member send attachments again |
+| `/attachmentblock list` | List who is blocked. Only you see the answer |
+
+Any uploaded file counts, including images, videos and voice messages, and so do files in
+forwarded messages. The whole message is deleted, with any text sent along with the file.
+Stickers, polls and links are not attachments; use `/linkblock` as well to stop GIFs
+and linked images.
+
+The same rules as for [link blocks](#blocking-links-from-a-member) apply: only members
+with **Manage Server** see these commands, the block covers every channel except the log
+channel, it stays if the member leaves and rejoins, and the bot needs **Manage
+Messages**. A scam post still gets the usual [scam action](#scam-filter). Blocks are
+saved in `data/attachment_blocks.json`.
 
 ## Creator only
 

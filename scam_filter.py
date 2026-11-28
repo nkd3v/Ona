@@ -56,6 +56,7 @@ VISION_FREE_IMAGES = 1000  # Google's free text-detection images per month
 BILLING_ZONE = timezone(timedelta(hours=-8), "Pacific")
 
 URL_PATTERN = re.compile(r"https?://\S+|\b(?:[a-z0-9-]+\.)+[a-z]{2,}/\S*", re.IGNORECASE)
+WWW_PATTERN = re.compile(r"\bwww\.(?:[a-z0-9-]+\.)+[a-z]{2,}", re.IGNORECASE)
 
 
 def image_hash(data: bytes) -> int | None:
@@ -122,6 +123,11 @@ def domain_pattern(domains: Iterable[str]) -> re.Pattern[str] | None:
 
 def has_link(text: str) -> bool:
     return URL_PATTERN.search(text) is not None
+
+
+def contains_link(text: str) -> bool:
+    """Whether the text has any link, including a "www." address with nothing after it."""
+    return has_link(text) or WWW_PATTERN.search(text) is not None
 
 
 def _squash(text: str) -> str:

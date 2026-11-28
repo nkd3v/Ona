@@ -12,6 +12,7 @@ import scam_filter
 from bot import (
     TIMEOUT_BLOCK,
     BlockedWordStore,
+    LinkBlockStore,
     LogChannelStore,
     LongTimeout,
     LongTimeoutStore,
@@ -2145,3 +2146,131 @@ class BlockWordCommandTests(unittest.IsolatedAsyncioTestCase):
         text = await self.run_command("list")
         self.assertLessEqual(len(text), 2000)
         self.assertIn("more", text)
+
+
+class LinkBlockStoreTests(unittest.TestCase):
+    def test_saves_reloads_and_forgets(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "link_blocks.json"
+        store = LinkBlockStore(path)
+        self.assertEqual(store.users, {})
+        store.set(1, 42, True)
+        store.set(1, 43, True)
+        store.set(2, 42, True)
+        self.assertEqual(LinkBlockStore(path).users, {1: {42, 43}, 2: {42}})
+        store.set(2, 42, False)
+        store.set(1, 43, False)
+        self.assertEqual(LinkBlockStore(path).users, {1: {42}})
+
+    def test_unreadable_file_is_reported(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "link_blocks.json"
+        path.write_text("[1, 2]", "utf-8")
+        with self.assertRaises(ValueError):
+            LinkBlockStore(path)
+
+
+class LinkBlockBotTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.sent = []
+
+        async def send(**kwargs):
+            self.sent.append(
+                {"embed": kwargs["embed"], "text": kwargs["file"].fp.read().decode("utf-8")}
+            )
+
+        self.bot, _ = make_bot(self, send, scam_images_dir=Path("/nonexistent"))
+        self.bot.link_blocks.set(1, 42, True)
+
+    async def asyncTearDown(self):
+        await self.bot.close()
+
+    async def test_link_from_blocked_member_is_deleted_and_logged(self):
+        author = member()
+        message = post(author, content="look https://example.com")
+        await self.bot.on_message(message)
+        message.delete.assert_awaited_once()
+        author.timeout.assert_not_awaited()  # deleted only
+        self.assertEqual(self.sent[0]["embed"].title, "Blocked link removed")
+        self.assertIn("link block", self.sent[0]["text"])
+
+    async def test_applies_to_chosen_moderators_and_bots(self):
+        authors = (member(moderator=True), member(bot=True))
+        for message_id, author in enumerate(authors, start=10):
+            message = post(author, message_id, content="www.example.com")
+            await self.bot.on_message(message)
+            message.delete.assert_awaited_once()
+
+    async def test_forwarded_link_is_deleted(self):
+        message = post(member())
+        message.message_snapshots = [SimpleNamespace(content="discord.gg/abc", attachments=[])]
+        await self.bot.on_message(message)
+        message.delete.assert_awaited_once()
+
+    async def test_other_messages_members_channels_and_servers_are_kept(self):
+        messages = [
+            post(member(), content="hello, e.g. main.py"),
+            post(member(), attachments=[attachment(b"not an image", "notes.txt")]),
+            post(member(43), content="https://example.com"),
+            post(member(), content="https://example.com", channel_id=999),
+            post(member(), content="https://example.com", guild_id=2),
+        ]
+        for message in messages:
+            await self.bot.on_message(message)
+            message.delete.assert_not_awaited()
+        self.assertEqual(self.sent, [])
+
+    async def test_scam_link_still_gets_the_scam_action(self):
+        author = member()
+        await self.bot.on_message(post(author, content="https://wispwin.com"))
+        author.timeout.assert_awaited_once()
+        self.assertEqual([s["embed"].title for s in self.sent], ["Scam post removed"])
+
+    async def test_works_without_a_log_channel(self):
+        self.bot.store.channels = {}
+        message = post(member(), content="https://example.com")
+        await self.bot.on_message(message)
+        message.delete.assert_awaited_once()
+        self.assertEqual(self.sent, [])
+
+    async def test_editing_a_link_in_is_caught(self):
+        before = post(member(), content="hello")
+        after = post(member(), content="hello https://example.com")
+        payload = SimpleNamespace(cached_message=before, message=after)
+        with patch.object(self.bot, "log_edit", AsyncMock()):
+            await self.bot.on_raw_message_edit(payload)
+        after.delete.assert_awaited_once()
+        self.assertIn("edited in", self.sent[0]["embed"].description)
+
+
+class LinkBlockCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.bot, _ = make_bot(self, AsyncMock())
+        self.commands = self.bot.tree.get_command("linkblock")
+
+    async def asyncTearDown(self):
+        await self.bot.close()
+
+    async def run_command(self, name, *args):
+        action = interaction()
+        await self.commands.get_command(name).callback(self.commands, action, *args)
+        return answer_text(self, action)
+
+    def test_only_server_managers_see_the_command(self):
+        data = self.commands.to_dict(self.bot.tree)
+        self.assertEqual(int(data["default_member_permissions"]), 32)  # Manage Server
+        names = [option["name"] for option in data["options"]]
+        self.assertEqual(sorted(names), ["add", "list", "remove"])
+
+    async def test_add_list_and_remove(self):
+        user = SimpleNamespace(id=42, mention="<@42>")
+        self.assertIn("No one's links", await self.run_command("list"))
+        self.assertIn("can no longer send links", await self.run_command("add", user))
+        self.assertIn("already blocked", await self.run_command("add", user))
+        self.assertEqual(LinkBlockStore(self.bot.link_blocks.path).users, {1: {42}})
+        self.assertIn("<@42> (`42`)", await self.run_command("list"))
+        self.assertIn("can send links again", await self.run_command("remove", user))
+        self.assertIn("are not blocked", await self.run_command("remove", user))
+        self.assertEqual(LinkBlockStore(self.bot.link_blocks.path).users, {})

@@ -253,5 +253,18 @@ class RepeatTrackerTests(unittest.TestCase):
             self.assertEqual(disabled.add(1, channel, "spam", "x", self.now), [])
 
 
+class ContainsLinkTests(unittest.TestCase):
+    def test_links(self):
+        for text in (
+            "https://example.com",
+            "[click](<http://a.example>)",
+            "discord.gg/abc",
+            "go to WWW.example.co.uk now",
+        ):
+            self.assertTrue(sf.contains_link(text), text)
+        for text in ("", "example.com", "e.g. this", "main.py", "www. nothing"):
+            self.assertFalse(sf.contains_link(text), text)
+
+
 if __name__ == "__main__":
     unittest.main()

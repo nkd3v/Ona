@@ -1,5 +1,5 @@
-"""Log deleted and edited messages and members joining or leaving, remove scam posts and
-blocked words, and run a spam-bot trap channel."""
+"""Log deleted and edited messages and members joining or leaving, remove scam posts,
+blocked words and links from chosen members, and run a spam-bot trap channel."""
 
 from __future__ import annotations
 
@@ -268,6 +268,31 @@ class BlockedWordStore:
             self.lists[guild_id] = word_filter.WordList(words)
         else:
             self.lists.pop(guild_id, None)
+
+
+class LinkBlockStore:
+    """Each server's members who may not send links, chosen with /linkblock add."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.users: dict[int, frozenset[int]] = {}
+        try:
+            raw = json.loads(path.read_text("utf-8"))
+            self.users = {int(k): frozenset(int(u) for u in v) for k, v in raw.items()}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            raise ValueError(f"Cannot read saved link blocks from {path}: {exc}") from exc
+
+    def set(self, guild_id: int, user_id: int, blocked: bool) -> None:
+        """Block or unblock links from one user in a server."""
+        saved = dict(self.users)
+        users = saved.pop(guild_id, frozenset())
+        users = users | {user_id} if blocked else users - {user_id}
+        if users:
+            saved[guild_id] = users
+        save_json(self.path, {str(k): sorted(v) for k, v in saved.items()})
+        self.users = saved
 
 
 @dataclass(frozen=True)
@@ -552,6 +577,7 @@ class ModeratorBot(discord.Client):
         self.member_logs = MemberLogStore(settings.data_dir / "member_logs.json")
         self.servers = ServerStore(settings.data_dir / "servers.json")
         self.blocked_words = BlockedWordStore(settings.data_dir / "blocked_words.json")
+        self.link_blocks = LinkBlockStore(settings.data_dir / "link_blocks.json")
         # Each member's last messages per channel, to find words spelled across several.
         self.recent_texts = word_filter.RecentMessages()
         # The bot's creator: the application's owner, or its team's members.
@@ -588,6 +614,7 @@ class ModeratorBot(discord.Client):
         self.tree.add_command(TrapChannelCommands(self))
         self.tree.add_command(MemberLogCommands(self))
         self.tree.add_command(BlockWordCommands(self))
+        self.tree.add_command(LinkBlockCommands(self))
         self.tree.add_command(timeout_command)
         self.tree.add_command(untimeout_command)
         self.tree.add_command(timeouts_command)
@@ -950,9 +977,10 @@ class ModeratorBot(discord.Client):
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         await self.log_edit(payload.cached_message, payload.message)
-        # Editing a blocked word into a message counts like sending it.
+        # Editing a blocked word or link into a message counts like sending it.
         if self.is_text_edit(payload.cached_message, payload.message):
-            await self.check_blocked_words(payload.message, edited=True)
+            if not await self.check_blocked_words(payload.message, edited=True):
+                await self.check_blocked_link(payload.message, edited=True)
 
     @staticmethod
     def is_text_edit(before: discord.Message | None, after: discord.Message) -> bool:
@@ -1201,12 +1229,43 @@ class ModeratorBot(discord.Client):
             return
         if await self.check_blocked_words(message):
             return
-        if not self.should_scan(message):
-            return
-        found = await self.find_scam(message)
-        if found is not None:
+        # Scams come before the link block, so a scam link still gets the scam action.
+        if self.should_scan(message) and (found := await self.find_scam(message)) is not None:
             reason, copies = found
             await self.remove_scam(message, reason, copies)
+            return
+        await self.check_blocked_link(message)
+
+    async def check_blocked_link(self, message: discord.Message, *, edited: bool = False) -> bool:
+        """Delete a message with a link from a user who may not send links.
+
+        Applies to whoever was chosen, moderators and bots included, and works without a
+        log channel. True if the message had a blocked link.
+        """
+        if message.guild is None or not self.is_allowed(message.guild.id):
+            return False
+        if message.author.id not in self.link_blocks.users.get(message.guild.id, ()):
+            return False
+        if message.channel.id == self.store.channels.get(message.guild.id):
+            return False
+        text, _ = message_parts(message)
+        if not scam_filter.contains_link(text):
+            return False
+        reason = "Links are blocked for this member"
+        if edited:
+            reason += ", edited in"
+        deleted = await self.delete_messages([message], reason)
+        await self.log_removal(
+            message,
+            [message],
+            reason,
+            deleted,
+            "Deleted only",
+            title="Blocked link removed",
+            actor="this bot's link block",
+            file_prefix="blocked-link",
+        )
+        return True
 
     async def check_blocked_words(self, message: discord.Message, *, edited: bool = False) -> bool:
         """Delete a member's message with a blocked word, and the earlier messages it was
@@ -2496,6 +2555,76 @@ class BlockWordCommands(
 def word_list(words: list[str]) -> str:
     """Words in code style, so markdown and mentions in them show as typed."""
     return ", ".join(f"`{word.replace('`', 'ˋ')}`" for word in words)
+
+
+class LinkBlockCommands(
+    app_commands.Group,
+    name="linkblock",
+    description="Stop chosen members from sending links",
+    guild_only=True,
+    default_permissions=discord.Permissions(manage_guild=True),
+):
+    def __init__(self, bot: ModeratorBot) -> None:
+        super().__init__()
+        self.bot = bot
+
+    def save(self, guild_id: int, user_id: int, blocked: bool) -> bool:
+        try:
+            self.bot.link_blocks.set(guild_id, user_id, blocked)
+        except OSError:
+            log.exception("Could not save link blocks for server %s", guild_id)
+            return False
+        return True
+
+    @app_commands.command(name="add", description="Delete every message with a link from a member")
+    @app_commands.describe(member="Who may no longer send links")
+    async def add(self, interaction: discord.Interaction, member: discord.User) -> None:
+        guild = interaction.guild
+        if guild is None:
+            await reply(interaction, "Invite the bot to this server first.")
+            return
+        if self.bot.user is not None and member.id == self.bot.user.id:
+            await reply(interaction, "I cannot block my own links.")
+            return
+        if member.id in self.bot.link_blocks.users.get(guild.id, ()):
+            await reply(interaction, f"Links from {member.mention} are already blocked.")
+            return
+        if not self.save(guild.id, member.id, True):
+            await reply(interaction, "I could not save this setting. Check the bot's console.")
+            return
+        log.info("Server %s (%s): blocked links from %s", guild, guild.id, member.id)
+        lines = [
+            f"{member.mention} can no longer send links. Their messages with links are "
+            "deleted, including GIF links and links edited in later."
+        ]
+        if guild.me is not None and not guild.me.guild_permissions.manage_messages:
+            lines.append("I also need the Manage Messages permission to delete them.")
+        if self.bot.log_channel_for(guild.id) is None:
+            lines.append("Set a log channel with `/logchannel set` to see what is removed.")
+        await reply(interaction, "\n".join(lines))
+
+    @app_commands.command(name="remove", description="Let a member send links again")
+    @app_commands.describe(member="Who may send links again")
+    async def remove(self, interaction: discord.Interaction, member: discord.User) -> None:
+        guild_id = interaction.guild_id or 0
+        if member.id not in self.bot.link_blocks.users.get(guild_id, ()):
+            await reply(interaction, f"Links from {member.mention} are not blocked.")
+            return
+        if not self.save(guild_id, member.id, False):
+            await reply(interaction, "I could not save this setting. Check the bot's console.")
+            return
+        log.info("Server %s: unblocked links from %s", guild_id, member.id)
+        await reply(interaction, f"{member.mention} can send links again.")
+
+    @app_commands.command(name="list", description="List the members who may not send links")
+    async def list_members(self, interaction: discord.Interaction) -> None:
+        users = self.bot.link_blocks.users.get(interaction.guild_id or 0, ())
+        if not users:
+            await reply(interaction, "No one's links are blocked. Use `/linkblock add`.")
+            return
+        header = f"Links are blocked for ({len(users)}):"
+        lines = [f"- <@{user_id}> (`{user_id}`)" for user_id in sorted(users)]
+        await reply(interaction, header + "\n" + fit_lines(lines, 1990 - len(header)))
 
 
 class MemberLogCommands(

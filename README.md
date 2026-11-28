@@ -18,6 +18,8 @@ A Python bot for Discord servers that:
 - deletes messages containing words or phrases each server blocks with `/blockword`,
   even when they are disguised, such as `s c a m`, `$c4m` or one letter per message.
   See [Blocked words](#blocked-words).
+- stops chosen members from sending links with `/linkblock`. See
+  [Blocking links from a member](#blocking-links-from-a-member).
 - runs a trap channel: anyone who posts in a channel marked "do not send messages
   here" is timed out and their recent messages are deleted. Spam bots post
   everywhere, so they fall for it. See [Trap channel](#trap-channel).
@@ -259,6 +261,30 @@ Members with **Manage Messages**, bots and the log channel are never checked. Bl
 words work even without a log channel, but you need one to see what was removed. The
 bot needs **Manage Messages** to delete messages. A server can block up to 500 words of
 up to 100 characters each. They are saved in `data/blocked_words.json`.
+
+## Blocking links from a member
+
+You can stop particular members from sending links, while everyone else still can.
+Their messages with a link are deleted and logged in the moderator log channel as
+"Blocked link removed", with a transcript. Nothing else happens to the member.
+
+| Command | What it does |
+| --- | --- |
+| `/linkblock add member:` | Delete every message with a link from this member |
+| `/linkblock remove member:` | Let the member send links again |
+| `/linkblock list` | List who is blocked. Only you see the answer |
+
+A link is anything starting with `http://` or `https://`, a `www.` address, or a domain
+followed by `/`, such as `discord.gg/abc`. A bare name such as `example.com` is not
+counted, since Discord does not make it clickable. GIFs picked from Discord's GIF menu
+are links, so they are deleted too; uploaded files are not. Forwarded messages and
+links edited into an earlier message are checked.
+
+Only members with **Manage Server** see these commands. The block applies to whoever you
+choose, including moderators and other bots, in every channel except the log channel. It
+works without a log channel, and the bot needs **Manage Messages** to delete messages.
+Blocks stay if the member leaves and rejoins. A scam link still gets the usual
+[scam action](#scam-filter). Blocks are saved in `data/link_blocks.json`.
 
 ## Creator only
 
